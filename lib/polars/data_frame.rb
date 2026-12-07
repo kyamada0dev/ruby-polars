@@ -75,6 +75,8 @@ module Polars
         self._df = Utils.sequence_to_rbdf(data, schema: schema, schema_overrides: schema_overrides, strict: strict, orient: orient, infer_schema_length: infer_schema_length)
       elsif data.is_a?(Series)
         self._df = Utils.series_to_rbdf(data, schema: schema, schema_overrides: schema_overrides, strict: strict)
+      elsif defined?(Numo::NArray) && data.is_a?(Numo::NArray)
+        self._df = self.class.from_numo(data, schema: schema, orient: orient)._df
       elsif data.respond_to?(:arrow_c_stream)
         # This uses the fact that RbSeries.from_arrow_c_stream will create a
         # struct-typed Series. Then we unpack that to a DataFrame.
@@ -128,6 +130,69 @@ module Polars
       df = DataFrame.allocate
       df._df = rb_df
       df
+    end
+
+    # Construct a DataFrame from a 1-D or 2-D Numo array.
+    #
+    # For a 2-D array of shape `[height, width]`, each of the `width` slices along
+    # axis 1 becomes a column (this round-trips with {#to_numo}). Building each
+    # column reuses the fast native Numo->Series conversion.
+    #
+    # @param data [Numo::NArray]
+    #   A 1-D or 2-D Numo array.
+    # @param schema [Object]
+    #   Column names as an Array (or the keys of a Hash). Defaults to
+    #   `column_0`, `column_1`, ...
+    # @param orient [String]
+    #   `"col"` (default) treats axis-1 slices as columns; `"row"` transposes first,
+    #   so each row of the array becomes a column.
+    #
+    # @return [DataFrame]
+    #
+    # @example
+    #   Polars::DataFrame.from_numo(Numo::DFloat[[1, 2], [3, 4]], schema: ["a", "b"])
+    #   # =>
+    #   # shape: (2, 2)
+    #   # ┌─────┬─────┐
+    #   # │ a   ┆ b   │
+    #   # │ --- ┆ --- │
+    #   # │ f64 ┆ f64 │
+    #   # ╞═════╪═════╡
+    #   # │ 1.0 ┆ 2.0 │
+    #   # │ 3.0 ┆ 4.0 │
+    #   # └─────┴─────┘
+    def self.from_numo(data, schema: nil, orient: nil)
+      require "numo/narray"
+
+      unless defined?(Numo::NArray) && data.is_a?(Numo::NArray)
+        raise ArgumentError, "expected a Numo::NArray, got #{data.class}"
+      end
+
+      columns =
+        case data.ndim
+        when 1
+          [data]
+        when 2
+          arr = orient == "row" ? data.transpose : data
+          arr.shape[1].times.map { |j| arr[true, j] }
+        else
+          raise ArgumentError, "from_numo expects a 1-D or 2-D array, got #{data.ndim}-D"
+        end
+
+      names =
+        if schema.nil?
+          columns.length.times.map { |i| "column_#{i}" }
+        else
+          keys = schema.is_a?(Hash) ? schema.keys : Array(schema)
+          keys = keys.map(&:to_s)
+          if keys.length != columns.length
+            raise ArgumentError,
+              "schema length (#{keys.length}) does not match number of columns (#{columns.length})"
+          end
+          keys
+        end
+
+      new(names.zip(columns).map { |name, col| Series.new(name, col) })
     end
 
     # Plot data.
@@ -816,15 +881,100 @@ module Polars
     #   )
     #   df.to_numo.class
     #   # => Numo::RObject
-    def to_numo
+    # Convert the DataFrame to a 2-D Numo array of shape `[height, width]`.
+    #
+    # Nulls are handled by dtype (see {Series#to_numo}): float columns fill nulls
+    # with `NaN`, integer columns raise unless `null_value` is given, and a
+    # `null_value` fills every column's nulls with that value. Filling happens in
+    # Polars (native) so the numeric fast path (single scatter into a row-major
+    # buffer) is used — no per-element Ruby Object boxing.
+    #
+    # @param null_value [Object, nil] value to substitute for nulls
+    # @return [Numo::NArray]
+    def to_numo(null_value: nil)
       require "numo/narray"
 
-      out = _df.to_numo
+      df = _frame_for_numo(null_value)
+      out = df._df.to_numo
       if out.nil?
-        Numo::NArray.vstack(width.times.map { |i| to_series(i).to_numo }).transpose
+        # Fallback (non-numeric supertype): match the fast path by returning a
+        # C-contiguous array (transpose alone yields a non-contiguous view).
+        Numo::NArray.vstack(df.width.times.map { |i| df.to_series(i).to_numo }).transpose.dup
       else
         out
       end
+    end
+
+    # Ordinary least squares via faer (pure Rust; no BLAS/Numo).
+    #
+    # `target` is a column of this DataFrame used as the response `y`; every other
+    # column is a predictor. The whole computation happens in Rust
+    # (Polars -> faer -> Polars), so no matrix is materialized on the Ruby side.
+    # Cast to floats and handle nulls in Polars first (they raise otherwise).
+    #
+    # @param target [String]
+    #   Name of the response column.
+    #
+    # @return [DataFrame] two columns: `feature` and `coefficient`.
+    #
+    # @example
+    #   df = Polars::DataFrame.new(
+    #     {"intercept" => [1.0, 1.0, 1.0], "x" => [1.0, 2.0, 3.0], "y" => [3.0, 5.0, 7.0]}
+    #   )
+    #   df.lstsq("y")
+    def lstsq(target)
+      _from_rbdf(_df.lstsq(target.to_s))
+    end
+
+    # Solve the square linear system `A x = B` via faer (pure Rust).
+    # `self` is `A` (n x n); `b` is `B` (n x k). Returns `X` (n x k) with `b`'s
+    # column names.
+    #
+    # @param b [DataFrame]
+    # @return [DataFrame]
+    def solve(b)
+      _from_rbdf(_df.solve(b._df))
+    end
+
+    # Singular values (the SVD's S), non-increasing, via faer (pure Rust).
+    #
+    # @return [DataFrame] one column `singular_value`.
+    def svd
+      _from_rbdf(_df.svd)
+    end
+
+    # Principal component analysis via faer (pure Rust). Columns are centered
+    # (and, when `scale: true`, standardized to unit variance for correlation
+    # PCA), then projected onto the top `n_components` principal components;
+    # returns the scores as columns `pc1..pck`. Explained variance can be
+    # derived from each score column's variance in Polars.
+    #
+    # @param n_components [Integer]
+    # @param scale [Boolean] standardize each column by its standard deviation
+    #   before decomposition (correlation PCA). Constant columns are left as-is.
+    # @return [DataFrame]
+    def pca(n_components, scale: false)
+      _from_rbdf(_df.pca(n_components, scale))
+    end
+
+    # Eigenvalues of a symmetric (self-adjoint) matrix via faer (pure Rust),
+    # in non-decreasing order (like numpy's `eigvalsh`). Only the lower triangle
+    # is referenced, so `self` is treated as symmetric and must be square.
+    # Intended for covariance / correlation matrices.
+    #
+    # @return [DataFrame] one column `eigenvalue`.
+    def eig_sym
+      _from_rbdf(_df.eig_sym)
+    end
+
+    # Cholesky factor `L` of `A = L Lᵀ` via faer (pure Rust). `self` must be
+    # symmetric positive definite (only the lower triangle is referenced) and
+    # square; raises otherwise. Returns the lower-triangular `L` with `self`'s
+    # column names.
+    #
+    # @return [DataFrame]
+    def cholesky
+      _from_rbdf(_df.cholesky)
     end
 
     # no to_pandas
@@ -7297,6 +7447,30 @@ module Polars
         "\n\nHint: Use the `filter` method instead."
       )
       raise TypeError, msg
+    end
+
+    # Return a DataFrame with nulls handled for `to_numo` (see {#to_numo}).
+    # Float columns fill nulls with NaN; integer columns raise unless a
+    # `null_value` is given; a `null_value` fills every column. Filling is done
+    # in Polars so the native numeric fast path applies (no boxing).
+    def _frame_for_numo(null_value)
+      nullable = columns.select { |c| self[c].null_count > 0 }
+      return self if nullable.empty?
+      return fill_null(null_value) unless null_value.nil?
+
+      fills = []
+      nullable.each do |c|
+        dt = self[c].dtype
+        if dt.float?
+          fills << F.col(c).fill_null(Float::NAN)
+        elsif dt.integer?
+          raise ArgumentError,
+            "to_numo: column #{c.inspect} (#{dt}) has nulls; pass null_value:, " \
+            "or fill_null/drop_nulls, or cast to a float dtype first"
+        end
+        # non-numeric with nulls: left as-is (the fast path bails to the fallback)
+      end
+      fills.empty? ? self : with_columns(fills)
     end
   end
 end
